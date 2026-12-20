@@ -37,6 +37,25 @@ import warnings
 warnings.filterwarnings( "ignore")
 DEBUG = False
 
+
+_BATCH_PROGRESS = None
+_BATCH_DEMO = ""
+
+
+def demo_log(*args, important=False, **kwargs):
+    """Keep routine single-demo logs, but only warnings during batch processing."""
+    if _BATCH_PROGRESS is None:
+        print(*args, **kwargs)
+    elif important:
+        message = kwargs.get("sep", " ").join(str(arg) for arg in args)
+        tqdm.write(f"{_BATCH_DEMO}: {message}", file=_BATCH_PROGRESS.fp)
+
+
+def batch_stage(stage):
+    if _BATCH_PROGRESS is not None:
+        _BATCH_PROGRESS.set_postfix_str(f"{_BATCH_DEMO} | {stage}")
+
+
 H5_KEYS = (
     "rgb_frames", "eef_pos", "eef_quat", "arm_action", "gripper_action",
     "gripper_state", "eef_pose", "joint_pos", "last_dtau_J", "last_tau_J",
@@ -68,7 +87,7 @@ def cleanup_entries(demo_path, demo_number):
     if directory.is_symlink() or directory.name != f"demonstration_{demo_number}":
         raise ValueError("Cleanup requires a real demonstration_<name> directory.")
     allowed = {Path(path).name for path in source_file_paths(demo_path, demo_number)}
-    allowed.update((f"demo_{demo_number}.h5", f"demo_{demo_number}.mp4"))
+    allowed.update((f"demo_{demo_number}.h5", f"demo_{demo_number}.mp4", "policy_observation_timing.jsonl"))
     files, directories = [], []
     for entry in directory.iterdir():
         if not entry.is_symlink() and entry.is_file() and entry.name in allowed:
@@ -100,6 +119,7 @@ def finish_demo_cleanup(demo_path, demo_number, source_snapshot):
     HDF5-sized copy. Both outputs are synced before any local files are removed.
     Publication failure rolls back new links and leaves the demo folder intact.
     """
+    batch_stage("publishing outputs / cleanup")
     files, directories = cleanup_entries(demo_path, demo_number)
     sources = source_file_paths(demo_path, demo_number)
     present_sources = [path for path in sources if os.path.lexists(path)]
@@ -136,7 +156,7 @@ def finish_demo_cleanup(demo_path, demo_number, source_snapshot):
     for path in directories:
         path.rmdir()
     directory.rmdir()
-    print(f"Saved outputs in {directory.parent}; removed {directory.name}.")
+    demo_log(f"Saved outputs in {directory.parent}; removed {directory.name}.")
 
 
 def validate_processed_h5(path, output_data, attrs):
@@ -220,8 +240,10 @@ def write_processed_h5(path, output_data, attrs, compression="none"):
                 h5f.create_dataset(key, data=output_data[key], **options)
             for key, value in attrs.items():
                 h5f.attrs[key] = value
-        print("Validating all processed HDF5 datasets and attributes...")
+        batch_stage("validating H5")
+        demo_log("Validating all processed HDF5 datasets and attributes...")
         validate_processed_h5(temporary_path, output_data, attrs)
+        batch_stage("syncing H5")
         with open(temporary_path, "rb") as saved:
             os.fsync(saved.fileno())
         os.replace(temporary_path, path)
@@ -236,6 +258,7 @@ def write_processed_h5(path, output_data, attrs, compression="none"):
 
 # demo numer is the first argument
 def main():
+    global _BATCH_PROGRESS, _BATCH_DEMO
     parser = argparse.ArgumentParser()
     # add mutually exclusive args "demo_number" and "demo_folder"
     group = parser.add_mutually_exclusive_group(required=True)
@@ -263,17 +286,31 @@ def main():
         data_root = f"{os.path.expanduser('~')}/openteach/extracted_data/{args.demo_folder}"
         if not os.path.exists(data_root):
             raise FileNotFoundError(f"Folder {data_root} does not exist. Please check the folder name and try again.")
-        for file in os.listdir(data_root):
+        pending = []
+        skipped = 0
+        for file in sorted(os.listdir(data_root)):
             if not file.startswith("demonstration_") or not os.path.isdir(os.path.join(data_root, file)):
-                # print(f"Skipping {file} as it does not match the expected demo folder format.")
                 continue
             demo_number = file[14:]
             if os.path.exists(os.path.join(data_root, file, f"demo_{demo_number}.h5")) and not args.video_only and not args.delete_source_files:
-                print(f"Demo {demo_number} already processed. Skipping...")
+                skipped += 1
                 continue
-            make_combined_video(args.demo_folder, demo_number, make_video=not args.no_video, video_only=args.video_only,
-                                delete_source_files=args.delete_source_files, h5_compression=args.h5_compression,
-                                camera_workers=args.camera_workers)
+            pending.append(demo_number)
+        description = f"Demos ({skipped} already processed)" if skipped else "Demos"
+        with tqdm(total=len(pending), desc=description, unit="demo", dynamic_ncols=True) as progress:
+            _BATCH_PROGRESS = progress
+            try:
+                for demo_number in pending:
+                    _BATCH_DEMO = demo_number
+                    batch_stage("checking inputs")
+                    make_combined_video(args.demo_folder, demo_number, make_video=not args.no_video,
+                                        video_only=args.video_only, delete_source_files=args.delete_source_files,
+                                        h5_compression=args.h5_compression, camera_workers=args.camera_workers)
+                    progress.update(1)
+                progress.set_postfix_str("done" if pending else "nothing to process")
+            finally:
+                _BATCH_PROGRESS = None
+                _BATCH_DEMO = ""
 
     else:
         raise ValueError("Either --demo_number or --demo_folder must be provided")
@@ -302,7 +339,7 @@ def make_combined_video(folder, demo_number, make_video=True, video_only=False,
     sources = source_file_paths(demo_path, demo_number)
     if delete_source_files:
         if not os.path.exists(demo_path) and os.path.isfile(os.path.join(os.path.dirname(demo_path), f"demo_{demo_number}.h5")):
-            print(f"Demo {demo_number}: already saved in parent folder; skipping.")
+            demo_log(f"Demo {demo_number}: already saved in parent folder; skipping.")
             return
         cleanup_entries(demo_path, demo_number)
         check_cleanup_destinations(demo_path, demo_number)
@@ -321,10 +358,11 @@ def make_combined_video(folder, demo_number, make_video=True, video_only=False,
         return
     source_snapshot = snapshot_sources(sources) if delete_source_files else None
     cmds_path = os.path.join(demo_path, f"deoxys_obs_cmd_history_{demo_number}.h5")
-    print(demo_path)
+    demo_log(demo_path)
     # freq = 15.0
 
-    print('loading observations and commands ...')
+    batch_stage("loading history")
+    demo_log('loading observations and commands ...')
     try:
         current_commit = subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
@@ -342,7 +380,9 @@ def make_combined_video(folder, demo_number, make_video=True, video_only=False,
             cmd_attrs[attr] = f.attrs[attr]
     cmd_attrs["openteach current commit"] = current_commit
 
+    batch_stage("loading RGB")
     rgb_frames, rgb_timestamps = load_rgb_cameras(demo_path, camera_workers)
+    batch_stage("aligning frames")
 
     output_data = {
         "cartesian_pose_cmd": [],
@@ -364,13 +404,13 @@ def make_combined_video(folder, demo_number, make_video=True, video_only=False,
     cam_stopped = np.min([x[-1] for x in rgb_timestamps])
     x = rgb_timestamps[0]
     dt = np.diff(x)
-    print(
+    demo_log(
         f"cam_0 rgb dt stats (s): "
         f"count={dt.size}, min={dt.min():.6f}, median={np.median(dt):.6f}, "
         f"mean={dt.mean():.6f}, max={dt.max():.6f}"
     )
 #    breakpoint()
-    for i in tqdm(range(len(cmd_data['index'])), desc="Processing data..."):
+    for i in tqdm(range(len(cmd_data['index'])), desc="Processing data...", disable=_BATCH_PROGRESS is not None):
         # once the robot is stopped (by releasing deadman switch), the robot state stops updating but the commands continue
         # detect this and skip these frames
         # print()
@@ -384,7 +424,7 @@ def make_combined_video(folder, demo_number, make_video=True, video_only=False,
             continue
 
         if np.isnan(cmd_data['gripper_state'][i]):
-            print(f"Frame {i} has NaN gripper state. Skipping frame...")
+            demo_log(f"Frame {i} has NaN gripper state. Skipping frame...", important=True)
             continue
 
         for key in ("arm_action", "gripper_action", "gripper_state", "eef_quat", "eef_pos", "eef_pose", "joint_pos", "last_dtau_J", "last_tau_J", "last_tau_J_d", "last_tau_ext_hat_filtered", "timestamp"):
@@ -431,22 +471,24 @@ def make_combined_video(folder, demo_number, make_video=True, video_only=False,
     for k, v in output_data.items():
         output_data[k] = np.array(v)
     path = f"{demo_path}/demo_{demo_number}.h5"
-    print(f"Saving processed data to {path}...")
+    demo_log(f"Saving processed data to {path}...")
+    batch_stage(f"writing H5 ({h5_compression})")
     write_processed_h5(path, output_data, cmd_attrs, compression=h5_compression)
     # make video
     if make_video:
         make_video_from_data(demo_path, demo_number, output_data)
     else:
-        print("No video flag passed. Skipping video creation.")
+        demo_log("No video flag passed. Skipping video creation.")
     if source_snapshot is not None:
         finish_demo_cleanup(demo_path, demo_number, source_snapshot)
 
 
 def make_video_from_h5(demo_path, demo_number):
+    batch_stage("loading H5")
     path = f"{demo_path}/demo_{demo_number}.h5"
     if not os.path.exists(path):
         raise FileNotFoundError(f"Missing processed h5: {path}")
-    print(f"Loading processed data from {path}...")
+    demo_log(f"Loading processed data from {path}...")
     with h5py.File(path, "r") as h5f:
         # Load only datasets consumed by the visualization.
         keys = ("rgb_frames", "joint_pos", "last_tau_ext_hat_filtered", "gripper_state", "gripper_action")
@@ -455,6 +497,7 @@ def make_video_from_h5(demo_path, demo_number):
 
 
 def make_video_from_data(demo_path, demo_number, output_data):
+    batch_stage("rendering preview")
     joint_plots_dir = f"{demo_path}/joint_state_plots"
     if not os.path.exists(joint_plots_dir):
         os.makedirs(joint_plots_dir)
@@ -463,9 +506,9 @@ def make_video_from_data(demo_path, demo_number, output_data):
         os.makedirs(joint_plots_dir)
 
     num_frames = len(output_data["rgb_frames"])
-    print(f"Total number of final frames in demo: {num_frames}")
+    demo_log(f"Total number of final frames in demo: {num_frames}")
 
-    print("\nGenerating joint state plot...\n")
+    demo_log("\nGenerating joint state plot...\n")
     joint_state_plot, joint_line_bounds = make_joint_state_plot(
         output_data["joint_pos"],
         output_data["last_tau_ext_hat_filtered"],
@@ -484,7 +527,7 @@ def make_video_from_data(demo_path, demo_number, output_data):
 
     with ThreadPoolExecutor() as executor:
         futures = []
-        progress_bar = tqdm(total=num_frames, desc="Saving combined frames...")
+        progress_bar = tqdm(total=num_frames, desc="Saving combined frames...", disable=_BATCH_PROGRESS is not None)
         for i in range(num_frames):
 
             futures.append(executor.submit(
@@ -598,7 +641,7 @@ def make_joint_state_plot(angles, tau_ext_hat_filtered, gripper_pos, gripper_cmd
 
 def load_rgb_camera(demo_path, camera):
     """Decode and validate one camera using its own VideoCapture instance."""
-    print(f"Loading rgb images from cam_{camera}...")
+    demo_log(f"Loading rgb images from cam_{camera}...")
     video_path = os.path.join(demo_path, f"cam_{camera}_rgb_video.avi")
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"Missing camera video: {video_path}")
@@ -608,7 +651,7 @@ def load_rgb_camera(demo_path, camera):
     if DEBUG:
         for key, value in metadata.items():
             if key != "timestamps":
-                print(key.ljust(25), value)
+                demo_log(key.ljust(25), value)
     # Milliseconds: recorder receive/decode time, or camera time in old recordings.
     timestamps = np.array(metadata["timestamps"]) / 1000
     # Ctrl+C can land after the final video write but before its timestamp append.
@@ -767,8 +810,8 @@ def save_image(path, image):
 
 
 def run_cmd(command, env=None):
-    print('------------------------------------------')
-    print("Running command:", command)
+    demo_log('------------------------------------------')
+    demo_log("Running command:", command)
 
     full_env = os.environ.copy()
     if env is not None:
@@ -783,20 +826,21 @@ def run_cmd(command, env=None):
         env=full_env,
     )
 
-    print("Standard Output:")
-    print(completed_process.stdout)
+    demo_log("Standard Output:")
+    demo_log(completed_process.stdout)
 
     if completed_process.returncode != 0:
-        print("Standard Error:")
-        print(completed_process.stderr)
+        demo_log("Standard Error:", important=True)
+        demo_log(completed_process.stderr, important=True)
 
-    print("Return Code:", completed_process.returncode)
-    print('------------------------------------------')
-    print()
+    demo_log("Return Code:", completed_process.returncode)
+    demo_log('------------------------------------------')
+    demo_log()
     return completed_process
 
 
 def compile_video(vid_name, frames_dir, results_dir):
+    batch_stage("encoding preview")
     command = f"yes | ffmpeg -framerate 40 -i {frames_dir}/frame_%03d.png -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p {results_dir}/{vid_name}.mp4"
     return run_cmd(command)
 
